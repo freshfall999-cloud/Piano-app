@@ -151,20 +151,27 @@
     return t;
   }
   function loadSong(def, level = "hard") {
-    let notes = [], beat = 60 / def.bpm, bars = [], end, cut = t => t;
+    let notes = [], beat = 60 / def.bpm, bars = [], end, cut = t => t, perBar = 0;
     if (def.notes) {                     // imported song: [midi, start, duration, isLeft, loudness]
       for (const [midi, start, dur, left, amp] of def.notes)
         notes.push({ midi, start, dur, amp, hand: left ? "left" : "right", state: "pending", played: false });
       notes.sort((a, b) => a.start - b.start || a.midi - b.midi);
-      if (def.beat) {                    // an arrangement: it knows its beat and where the bars start
+      const played = def.rec || def.by === "Recorded by you";      // played by hand into ⏺ Record
+      if (def.beat && !played) {         // an arrangement: it knows its beat and where the bars start
         beat = def.beat;
         end = Math.max(...notes.map(n => n.start + n.dur));
         for (let t = def.bar0 || 0; t < end; t += beat * 4) bars.push(t);
-      } else {
+      } else {                           // a performance: its beat is followed as it speeds up and slows down
         beat = guessBeat(notes);
-        cut = closeGaps(notes, beat);
+        if (!played) cut = closeGaps(notes, beat);
         end = Math.max(...notes.map(n => n.start + n.dur));
-        for (let t = 0; t < end; t += beat * 4) bars.push(t);
+        const beats = trackBeats(notes, beat, end);
+        if (beats) {
+          for (let i = 0; i < beats.length; i += 4) bars.push(beats[i]);
+          const gaps = beats.slice(1).map((t, i) => t - beats[i]).sort((a, b) => a - b);
+          beat = gaps[gaps.length >> 1];
+          perBar = 4;
+        } else for (let t = 0; t < end; t += beat * 4) bars.push(t);
       }
     } else {
       const lb = [];
@@ -182,7 +189,7 @@
     // a recording without pedal marks: let its notes ring on to the next one instead
     if (def.notes && !def.beat && !(def.pedal && def.pedal.length)) letRing(uniq, beat);
     const handy = playable(uniq);
-    return { def, notes: handy, end, beat, bars: barList, pedal };
+    return { def, notes: handy, end, beat, bars: barList, pedal, perBar };
   }
   // ---------- The band behind you: drums, bass and strings that follow the song's beat and chords ----------
   // The bars come from the song (a regular grid of its usual bar length, after any pick-up); the chords from its
@@ -398,6 +405,45 @@
     return out.sort((a, b) => a.start - b.start || a.midi - b.midi);
   }
   // a recording has no written tempo: take the typical time between notes as the beat (between 0.35 and 0.9 s)
+  // Follow the beat through a performance. Nobody plays at one exact speed, so a fixed grid slides away from the
+  // music after a few bars (and the sheet music then shows notes in the wrong places). Going through the notes in
+  // order: a note that lands near a beat or a half beat pulls the beat to it and nudges the tempo; notes in between
+  // (sixteenths, grace notes) don't steer. Returns the time of every beat, from the first note on.
+  function trackBeats(notes, beat, end) {
+    const on = [];
+    for (const n of notes) if (!on.length || n.start - on[on.length - 1] > 0.06) on.push(n.start);
+    if (on.length < 4) return null;
+    // the tempo at the start: the first gaps between notes, each doubled or halved to the size of a beat
+    const first = on.slice(1, 17).map((t, i) => { let g = t - on[i]; while (g > beat * 1.41) g /= 2; while (g < beat / 1.41) g *= 2; return g; }).sort((x, y) => x - y);
+    let a = on[0], b = 0, T = first.length >= 3 ? first[first.length >> 1] : beat, skipped = 0;
+    const pts = [[0, a]];                              // [beat number, its time]
+    for (let i = 1; i < on.length; i++) {
+      const o = on[i], x = (o - a) / T;
+      if (x < 0.3) continue;
+      let r = Math.round(x * 2) / 2;
+      if (r > 6) { r = Math.max(1, Math.round(x)); a = o; b += r; pts.push([b, a]); skipped = 0; continue; }   // after a long silence: count on from here
+      // after a held note or a rest the next note comes in on a beat far more often than between two
+      if (x > 1.7) r = Math.round(x);
+      // (three notes in a row that fit nowhere: the beat has slipped, so take the nearest place rather than drift on)
+      if (Math.abs(x - r) > (x > 1.7 ? Math.min(0.45, 0.22 + 0.06 * r) : 0.17) && ++skipped < 3) continue;
+      skipped = 0;
+      const pred = a + r * T, whole = Number.isInteger(r);
+      T = Math.max(beat * 0.72, Math.min(beat * 1.4, T + (whole ? 0.3 : 0.15) * (o - pred) / r));   // (never as far as half or double: that is another beat)
+      a = pred + 0.7 * (o - pred); b += r;
+      pts.push([b, a]);
+    }
+    // the time of each whole beat: between the points that were heard, and on at the last tempo after them
+    const out = [];
+    let j = 0;
+    for (let k = 0; ; k++) {
+      while (j < pts.length - 2 && pts[j + 1][0] <= k) j++;
+      const [b0, t0] = pts[j], [b1, t1] = pts[j + 1] || [b0 + 1, t0 + T];
+      const t = k > pts[pts.length - 1][0] ? pts[pts.length - 1][1] + (k - pts[pts.length - 1][0]) * T : t0 + (k - b0) * (t1 - t0) / (b1 - b0);
+      if (t > end + 0.01 || k > 20000) break;
+      out.push(t);
+    }
+    return out.length >= 2 ? out : null;
+  }
   function guessBeat(notes) {
     const on = [];
     for (const n of notes) if (!on.length || n.start - on[on.length - 1] > 0.08) on.push(n.start);
@@ -1735,6 +1781,13 @@
       if (a > best) { best = a; key = KEY_OF[t]; }
       if (m > best) { best = m; key = KEY_OF[(t + 3) % 12]; }
     }
+    // a song that never uses the notes that tell two keys apart gets the simpler one (fewer sharps or flats)
+    const total = w.reduce((x, y) => x + y, 0), SCALE = [0, 2, 4, 5, 7, 9, 11];
+    for (const k of [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6]) {
+      if (Math.abs(k) >= Math.abs(key)) break;
+      const tonic = KEY_OF.indexOf(k), inKey = new Set(SCALE.map(i => (i + tonic) % 12));
+      if (w.every((x, pc) => inKey.has(pc) || x < total * 0.02)) { key = k; break; }
+    }
     return key;
   }
   let sheet = null;                                     // rebuilt when the song, difficulty or screen size changes
@@ -1763,7 +1816,9 @@
     const bars = [];
     let TT = 0;
     for (let i = 0; i < edges.length - 1; i++) {
-      const t0 = edges[i], t1 = edges[i + 1], n = Math.max(1, Math.min(12, Math.round((t1 - t0) / beat)));
+      // (a followed performance: every bar has all its beats, however long it took; not the last one, or a short lead-in)
+      const full = song.perBar && i < edges.length - 2 && edges[i + 1] - edges[i] > beat * 2;
+      const t0 = edges[i], t1 = edges[i + 1], n = full ? song.perBar : Math.max(1, Math.min(song.perBar || 12, Math.round((t1 - t0) / beat)));
       bars.push({ t0, t1, n, ticks: n * 4, T0: TT, cols: [], full: {}, num: i + 1 }); TT += n * 4;
     }
     const barOfT = T => { let lo = 0, hi = bars.length - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (bars[m].T0 <= T) lo = m; else hi = m - 1; } return bars[lo]; };
