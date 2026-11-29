@@ -1585,7 +1585,7 @@
   const tint = (h, m, a = 1) => { const [r, g, b] = hexRgb(h).map(v => Math.round(v + (255 - v) * m)); return `rgba(${r},${g},${b},${a})`; };   // toward white
   const shade = (h, m) => { const [r, g, b] = hexRgb(h).map(v => Math.round(v * m)); return `rgb(${r},${g},${b})`; };                       // toward black
   function applyFx(save = true) {
-    red = !FX.classic; COLORS.right = FX.right; COLORS.left = FX.left; grad = null;
+    red = !FX.classic; COLORS.right = FX.right; COLORS.left = FX.left; grad = null; glowCache.clear();
     if (fx && fx.setStyle) fx.setStyle({ motion: FX.motion, color: FX.particle, amount: FX.amount, size: FX.size * (1 + 0.15 * FX.vivid), vivid: FX.vivid });
     $("fxPreset").value = FX.preset; $("fxRight").value = FX.right; $("fxLeft").value = FX.left; $("fxParticle").value = FX.particle;
     $("fxMotion").value = FX.motion; $("fxAmount").value = FX.amount; $("fxSize").value = FX.size; $("fxBloom").value = FX.bloom; $("fxRays").checked = !!FX.rays;
@@ -1624,7 +1624,11 @@
     bloomCv.style.filter = `blur(${(strong ? 9 : 6) + 2 * V}px)` + (V > 0 ? ` saturate(${1 + 0.5 * V}) brightness(${1 + 0.35 * V})` : "");
     bloomSize();
   }
-  function bloomSize() { if (bloomCv) { bloomCv.width = Math.max(1, Math.round(W * BS)); bloomCv.height = Math.max(1, Math.round(H * BS)); } }
+  function bloomSize() {
+    if (!bloomCv) return;
+    bloomCv.width = Math.max(1, Math.round(W * BS)); bloomCv.height = Math.max(1, Math.round(H * BS));
+    bloomCv.style.clipPath = `inset(0 0 ${Math.max(0, H - kbTop + 3)}px 0)`;      // the glow stays above the keys
+  }
   const glowList = [];                                 // what glows this frame: [kind, ...]
   function renderBloom() {
     if (!bloomCv || bloomCv.hidden) { glowList.length = 0; return; }
@@ -2480,6 +2484,23 @@
   window.__keyfallPrint = { printPages, pdfFromPages };              // (for automated tests)
 
   const perf = { n: 0, sum: 0, sq: 0, noBloom: false, last: null, off: false };
+  // The glow of a falling note: its bar drawn once with a real blur (smooth, no edges), kept as a small picture.
+  const glowCache = new Map();
+  function noteGlow(color, w) {
+    const wr = Math.max(4, Math.round(w)), V = FX.vivid, key = color + "|" + wr + "|" + V;
+    let g = glowCache.get(key);
+    if (g) return g;
+    const pad = Math.round(20 + 8 * V), r = Math.min(6, wr / 2), mid = 4;
+    const cv = document.createElement("canvas"); cv.width = wr + 2 * pad; cv.height = 2 * pad + 2 * r + mid;
+    const c = cv.getContext("2d"), bar = () => { c.beginPath(); c.roundRect ? c.roundRect(pad, pad, wr, 2 * r + mid, r) : c.rect(pad, pad, wr, 2 * r + mid); c.fill(); };
+    c.fillStyle = color; c.shadowColor = color;
+    c.globalAlpha = 0.5 + 0.25 * V; c.shadowBlur = pad * 0.9; bar();          // a wide, faint glow
+    c.globalAlpha = 0.6 + 0.2 * V; c.shadowBlur = pad * 0.35; bar();          // a closer, stronger one
+    c.globalCompositeOperation = "destination-out"; c.globalAlpha = 1; c.shadowBlur = 0; c.shadowColor = "transparent"; bar();   // (the bar itself is drawn by the note)
+    if (glowCache.size > 60) glowCache.clear();
+    g = { cv, pad, r, mid }; glowCache.set(key, g);
+    return g;
+  }
   const keyDepth = new Map();                        // how far down each key is (0 up … 1 down), eased
   let lastDraw = 0, drawDt = 0, ambient = 0;
   function draw() {
@@ -2530,14 +2551,17 @@
         const near = user && n.state === "pending" && n.start - time < 0.35 && n.start + n.dur > time;
         if (red) {                                       // a glowing bar of red light: soft halo, bright core
           const a0 = ctx.globalAlpha, c = n.state === "miss" ? "#7a2a36" : base, top = Math.max(-20, yb - h);
-          ctx.globalCompositeOperation = "lighter"; ctx.fillStyle = c;
-          // (a note about to be played glows brighter: wider, stronger halo layers instead of a slow blurred shadow)
-          const hv = 1 + 0.6 * FX.vivid;                    // (vivid: every halo stronger, and one more, wider)
-          if (FX.vivid > 0) { ctx.globalAlpha = a0 * 0.035 * FX.vivid; rrect(x0 - 22, top - 22, w0 + 44, yb - top + 44, 26); ctx.fill(); }
-          if (near) { ctx.globalAlpha = a0 * 0.1 * hv; rrect(x0 - 14, top - 14, w0 + 28, yb - top + 28, 18); ctx.fill(); }
-          ctx.globalAlpha = Math.min(1, a0 * (near ? 0.2 : 0.09) * hv); rrect(x0 - 8, top - 8, w0 + 16, yb - top + 16, 12); ctx.fill();
-          ctx.globalAlpha = Math.min(1, a0 * (near ? 0.36 : 0.2) * hv); rrect(x0 - 3.5, top - 3.5, w0 + 7, yb - top + 7, 9); ctx.fill();
-          ctx.globalCompositeOperation = "source-over"; ctx.globalAlpha = a0;
+          // its glow: a soft blurred picture of the bar, made once and stretched to the note's length
+          // (a note about to be played glows brighter)
+          const gl = noteGlow(c, w0), gy = yb - h - gl.pad, gx = x0 - gl.pad, gw = gl.cv.width, cap = gl.pad + gl.r, mid = h - 2 * gl.r;
+          ctx.globalCompositeOperation = "lighter"; ctx.globalAlpha = Math.min(1, a0 * (near ? 1 : 0.7));
+          if (mid <= 0) ctx.drawImage(gl.cv, gx, gy, gw, h + 2 * gl.pad);
+          else {
+            ctx.drawImage(gl.cv, 0, 0, gw, cap, gx, gy, gw, cap);
+            ctx.drawImage(gl.cv, 0, cap, gw, gl.mid, gx, gy + cap, gw, mid);
+            ctx.drawImage(gl.cv, 0, cap + gl.mid, gw, cap, gx, gy + cap + mid, gw, cap);
+          }
+          ctx.globalCompositeOperation = "source-over"; ctx.globalAlpha = a0; ctx.fillStyle = c;
           const gr = ctx.createLinearGradient(x0, 0, x0 + w0, 0);
           gr.addColorStop(0, c); gr.addColorStop(0.5, n.state === "miss" ? c : tint(c, 0.25)); gr.addColorStop(1, c);
           ctx.fillStyle = gr; rrect(x0, yb - h, w0, h, Math.min(6, w0 / 2)); ctx.fill();
@@ -2678,9 +2702,10 @@
     const rail = red ? COLORS.right : "#7fd4ff";
     if (red) glowList.push(["rail", rail]);
     // (its glow is a soft gradient strip: a blurred shadow across the whole screen every frame is slow on an iPad)
-    const rh = 12 + (red ? 5 * FX.vivid : 0), rg = ctx.createLinearGradient(0, kbTop - 2 - rh, 0, kbTop - 2 + rh);
-    rg.addColorStop(0, rgba(rail, 0)); rg.addColorStop(0.5, rgba(rail, Math.min(0.9, 0.45 + (red ? 0.2 * FX.vivid : 0)))); rg.addColorStop(1, rgba(rail, 0));
-    ctx.fillStyle = rg; ctx.fillRect(0, kbTop - 2 - rh, W, rh * 2);
+    // (only above the keys: it lights the stage, it doesn't tint the keyboard)
+    const rh = 12 + (red ? 5 * FX.vivid : 0), rg = ctx.createLinearGradient(0, kbTop - 2 - rh, 0, kbTop - 2);
+    rg.addColorStop(0, rgba(rail, 0)); rg.addColorStop(1, rgba(rail, Math.min(0.9, 0.45 + (red ? 0.2 * FX.vivid : 0))));
+    ctx.fillStyle = rg; ctx.fillRect(0, kbTop - 2 - rh, W, rh);
     ctx.fillStyle = rail; ctx.fillRect(0, kbTop - 3, W, 2);
     if (red) { ctx.fillStyle = tint(rail, 0.75, 0.55); ctx.fillRect(0, kbTop - 2.5, W, 1); }
     // where a playing key meets the notes: only a thin line of light along the rail (no glowing ball)
