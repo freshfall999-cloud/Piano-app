@@ -644,6 +644,14 @@
     // The bars, as the file writes them: every bar's start and its length in sixteenth notes, from the file's time
     // signatures. The song starts at the bar that holds the first note (so a pick-up keeps its rests).
     sigs.sort((x, y) => x[0] - y[0]);
+    if (!sigs.length) {                                  // no time signature in the file: three or four beats to a bar, by where its long notes start
+      const all = tracks.flat(), score = L => {
+        let on = 0, tot = 0;
+        for (const n of all) { const w = Math.min(n.t1 - n.t0, 4 * div), r = n.t0 % (L * div); tot += w; if (r < div / 8 || L * div - r < div / 8) on += w; }
+        return on / (tot || 1) * L;
+      };
+      if (score(3) > score(4) * 1.12) sigs.push([0, 3, 4]);
+    }
     const firstTick = Math.min(...tracks.map(tr => Math.min(...tr.map(n => n.t0)))), lastTick = Math.max(...tracks.map(tr => Math.max(...tr.map(n => n.t1))));
     const barTicks = [];                                 // [start tick, sixteenths]
     for (let tick = 0, si = -1, num = 4, den = 4; tick < lastTick && barTicks.length < 5000;) {
@@ -656,8 +664,17 @@
     let fb = 0; while (fb + 1 < barTicks.length - 1 && barTicks[fb + 1][0] <= firstTick) fb++;
     const used = barTicks.slice(fb), t0 = sec(used[0][0]), r3 = x => Math.round(x * 1000) / 1000;
     const keyAt = keys.filter(k => k[0] <= firstTick).pop() || keys[0];
+    // the tempo marks: quarter notes a minute at the start, and at every bar where a new steady tempo begins
+    const usAt = tick => { let g = segs[0]; for (const x of segs) { if (x.tick > tick) break; g = x; } return g.us; };
+    const bpm = [];
+    let marked = 0;
+    used.slice(0, -1).forEach((b, i) => {
+      const a = b[0], e = used[i + 1][0], us = usAt(i ? a : Math.max(a, firstTick));
+      const steady = segs.every(x => x.tick <= a || x.tick >= e || Math.abs(x.us / us - 1) < 0.04);
+      if (!i || (steady && Math.abs(us / marked - 1) > 0.04)) { bpm.push([i, Math.round(60e6 / us)]); marked = us; }
+    });
     const grid = { t: used.map(b => r3(sec(b[0]) - t0)), s: used.slice(0, -1).map(b => b[1]), sig: [used[0][2], used[0][3]],
-      key: keyAt && Math.abs(keyAt[1]) <= 7 ? keyAt[1] : null };
+      key: keyAt && Math.abs(keyAt[1]) <= 7 ? keyAt[1] : null, bpm };
     const out = [];
     for (const tr of tracks) for (const n of tr)
       out.push([n.midi, r3(sec(n.t0) - t0), r3(Math.max(sec(n.t1) - sec(n.t0), 0.05)), tracks.length > 1 ? +(tr !== top) : +(n.midi < 60)]);
@@ -665,8 +682,33 @@
       .filter(([a, b]) => b > a).sort((x, y) => x[0] - y[0]);
     return { notes: out, pedal, grid, split: tracks.length > 1 };
   }
-  const saveImported = () => { try { localStorage.setItem("keyfall:imported", JSON.stringify(SONGS.filter(s => s.notes))); } catch (e) {} };
+  // A MIDI song keeps its file (small), so a better reader in a later version can read it again by itself.
+  const MIDI_V = 3;                                     // the reader's version
+  const b64 = buf => { let s = ""; const u = new Uint8Array(buf); for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); };
+  const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0)).buffer;
+  const staleMidi = def => !!def.notes && def.by === "Imported" && !def.grid;     // added before files and their bars were kept
+  const saveImported = () => {
+    for (;;) {
+      try { localStorage.setItem("keyfall:imported", JSON.stringify(SONGS.filter(s => s.notes))); return; }
+      catch (e) {                                       // no room left: let go of the largest kept file and try again
+        const big = SONGS.filter(s => s.mid).sort((a, b) => b.mid.length - a.mid.length)[0];
+        if (!big) return;
+        delete big.mid;
+      }
+    }
+  };
   try { SONGS.push(...(JSON.parse(localStorage.getItem("keyfall:imported")) || []).map(s => ({ ...s, title: s.title.replace(/_+/g, " ").replace(/\s+/g, " ").trim() }))); } catch (e) {}
+  {
+    let again = false;
+    for (const s of SONGS) if (s.notes && s.mid && s.pv !== MIDI_V) try {
+      const got = parseMidi(unb64(s.mid));
+      if (!got.grid) continue;
+      s.notes = got.notes; s.grid = got.grid; s.split = got.split; s.pv = MIDI_V;
+      if (got.pedal && got.pedal.length) s.pedal = got.pedal; else delete s.pedal;
+      again = true;
+    } catch (e) {}
+    if (again) saveImported();
+  }
 
   // ---------- Game state ----------
   let song = null, state = "idle";      // idle | running | paused | done
@@ -1791,16 +1833,18 @@
   const KEY_OF = [0, -5, 2, -3, 4, -1, 6, 1, -4, 3, -2, 5];          // sharps (+) or flats (−) of the major key on each note
   const SHARP_ORDER = [3, 0, 4, 1, 5, 2, 6], FLAT_ORDER = [6, 2, 5, 1, 4, 0, 3];   // F C G D A E B  /  B E A D G C F
   const KEY_STEPS = { 1: [38, 35, 39, 36, 33, 37, 34], [-1]: [34, 37, 33, 36, 32, 35, 31] };   // where they sit on the treble staff
+  const pcWeights = notes => { const w = new Array(12).fill(0); for (const n of notes) w[n.midi % 12] += Math.min(n.dur, 1.5) + 0.2; return w; };
+  const profCorr = (w, prof, t) => {                         // how well the notes fit a key's profile with its home note on t
+    let mx = 0, my = 0; for (let i = 0; i < 12; i++) { mx += w[i] / 12; my += prof[i] / 12; }
+    let sxy = 0, sxx = 0, syy = 0;
+    for (let i = 0; i < 12; i++) { const x = w[i] - mx, y = prof[(i - t + 12) % 12] - my; sxy += x * y; sxx += x * x; syy += y * y; }
+    return sxy / Math.sqrt(sxx * syy || 1);
+  };
+  // with this key signature, is the song in the minor key (G minor rather than B flat major)?
+  const minorKey = (notes, key) => { const w = pcWeights(notes), t = (((key * 7) % 12) + 12) % 12; return profCorr(w, MINOR_P, (t + 9) % 12) > profCorr(w, MAJOR_P, t); };
   function keySigOf(notes) {                                 // the key signature that suits the song best (Krumhansl's key profiles)
     if (notes.length < 12) return 0;
-    const w = new Array(12).fill(0);
-    for (const n of notes) w[n.midi % 12] += Math.min(n.dur, 1.5) + 0.2;
-    const corr = (prof, t) => {
-      let mx = 0, my = 0; for (let i = 0; i < 12; i++) { mx += w[i] / 12; my += prof[i] / 12; }
-      let sxy = 0, sxx = 0, syy = 0;
-      for (let i = 0; i < 12; i++) { const x = w[i] - mx, y = prof[(i - t + 12) % 12] - my; sxy += x * y; sxx += x * x; syy += y * y; }
-      return sxy / Math.sqrt(sxx * syy || 1);
-    };
+    const w = pcWeights(notes), corr = (prof, t) => profCorr(w, prof, t);
     let best = -2, key = 0;
     for (let t = 0; t < 12; t++) {
       const a = corr(MAJOR_P, t), m = corr(MINOR_P, t);
@@ -1830,10 +1874,15 @@
     const keyAlter = new Array(7).fill(0);
     if (key > 0) SHARP_ORDER.slice(0, key).forEach(l => keyAlter[l] = 1);
     if (key < 0) FLAT_ORDER.slice(0, -key).forEach(l => keyAlter[l] = -1);
+    // A black key is a sharp or a flat by its place in the key, as printed music writes it: the notes a key borrows
+    // most are the raised ones just above its own (F sharp and C sharp in G minor) and the lowered ones just below
+    // (B flat and E flat in C major). Counted along the circle of fifths, from the key's own notes.
+    const FIFTHS = [0, 2, 4, -1, 1, 3, 5], lowest = key - (notes.length >= 12 && minorKey(notes, key) ? 2 : 3);
     const spell = midi => {
       const pc = midi % 12, oct = Math.floor(midi / 12) - 1;
       if (pc in WHITE_STEP) return { step: oct * 7 + WHITE_STEP[pc], acc: 0 };
-      return flats ? { step: oct * 7 + WHITE_STEP[pc + 1], acc: -1 } : { step: oct * 7 + WHITE_STEP[pc - 1], acc: 1 };
+      const sharp = FIFTHS[WHITE_STEP[pc - 1]] + 7;
+      return sharp >= lowest && sharp <= lowest + 11 ? { step: oct * 7 + WHITE_STEP[pc - 1], acc: 1 } : { step: oct * 7 + WHITE_STEP[pc + 1], acc: -1 };
     };
     // ---- bars, each split into sixteenths ("ticks"); a bar keeps its own length, so tempo drift in a recording doesn't matter ----
     let bl = (song.bars || []).filter(b => b > 0.01);
@@ -1850,6 +1899,7 @@
       const ticks = G ? G.s[i] : n * 4;                  // (a MIDI file's bar has exactly the sixteenths its time signature says)
       bars.push({ t0, t1, n, ticks, T0: TT, cols: [], full: {}, num: i + 1 }); TT += ticks;
     }
+    if (G && G.bpm) for (const [i, v] of G.bpm) if (i > 0 && bars[i]) bars[i].bpm = v;       // a new tempo, written over its bar
     const barOfT = T => { let lo = 0, hi = bars.length - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (bars[m].T0 <= T) lo = m; else hi = m - 1; } return bars[lo]; };
     const barOfTime = t => { let lo = 0, hi = bars.length - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (bars[m].t0 <= t) lo = m; else hi = m - 1; } return bars[lo]; };
     // a recording's timing wobbles a little: snap to eighth notes unless a note is clearly on a sixteenth
@@ -1959,6 +2009,30 @@
     }
     pieces.sort((x, y) => x.T - y.T || (x.staff < y.staff ? -1 : 1));
     for (const c of byKey.values()) c.pieces.forEach((pc, i) => { pc.cont = i > 0; pc.tie = i < c.pieces.length - 1 ? c.pieces[i + 1] : null; pc.prev = i ? c.pieces[i - 1] : null; });
+    // ---- the left hand's clef: a MIDI file with a part for each hand keeps the left hand on the lower staff, so where
+    // that hand plays high the staff changes to the treble clef and back (at a bar line that no note is tied across) ----
+    if (G && song.def.split) {
+      const per = bars.map(() => ({ lo: 200, sum: 0, n: 0, held: false }));
+      for (const c of chords.b) for (const pc of c.pieces) {
+        const p = per[pc.bar.num - 1];
+        for (const it of c.items) { p.lo = Math.min(p.lo, it.n.midi); p.sum += it.n.midi; p.n++; }
+        if (pc.prev && pc.prev.bar !== pc.bar) p.held = true;
+      }
+      const high = p => p.lo >= 57 && p.sum / p.n >= 64, low = p => p.lo < 52 || p.sum / p.n < 58;
+      let clef = 0;
+      bars.forEach((b, i) => {
+        const p = per[i];
+        if (p.n && !p.held) {
+          const next = per.slice(i + 1).find(q => q.n);
+          if (!clef && high(p) && (p.lo >= 64 || !next || !low(next))) clef = 1;     // (not for one bar between two low ones)
+          else if (clef && low(p)) clef = 0;
+        }
+        b.clefB = clef;
+      });
+      bars.forEach((b, i) => b.clefNext = i + 1 < bars.length && bars[i + 1].clefB !== b.clefB ? (bars[i + 1].clefB ? "t" : "b") : null);
+      // (on a treble-clef stretch the notes sit an octave and a sixth lower on the staff's lines)
+      for (const c of chords.b) if (c.pieces.length && c.pieces[0].bar.clefB) c.items.forEach(it => { it.step -= 12; it.cs = 12; });
+    }
     for (const pc of pieces) {
       const v = pc.v;
       Object.assign(pc, { open: v >= 8, stem: v < 16, dot: v === 12 || v === 6 || v === 3, flags: v === 1 ? 2 : v <= 3 ? 1 : 0,
@@ -1974,8 +2048,9 @@
       for (const pc of pieces) {
         if (pc.bar !== b || pc.staff !== staff || pc.rest) continue;
         pc.signs = pc.chord.items.map(it => {
-          const now = state.has(it.step) ? state.get(it.step) : keyAlter[((it.step % 7) + 7) % 7];
-          state.set(it.step, it.acc);
+          const real = it.step + (it.cs || 0);            // (the note's own line, whatever the clef)
+          const now = state.has(real) ? state.get(real) : keyAlter[((real % 7) + 7) % 7];
+          state.set(real, it.acc);
           return pc.cont || now === it.acc ? null : it.acc;
         });
       }
@@ -2026,7 +2101,7 @@
           c.w = w(((i + 1 < b.cols.length ? b.cols[i + 1].T : b.T0 + b.ticks) - c.T) / 4);
           if (c.groups.some(g => g.signs && g.signs.some(x => x !== null))) c.w += sp * 0.9;   // room for a sharp/flat/natural
         });
-        b.w = b.cols.length ? pad + b.lead + b.cols.reduce((a, c) => a + c.w, 0) : sp * 8;
+        b.w = (b.cols.length ? pad + b.lead + b.cols.reduce((a, c) => a + c.w, 0) : sp * 8) + (b.clefNext ? sp * 2.6 : 0);
       }
       const systems = [];
       let cur = null;
@@ -2073,7 +2148,7 @@
         if (g.staff === "t") hiT = Math.max(hiT, its[its.length - 1].step + (g.up ? 7 : 0) + (its.some(i => i.ott > 0) ? 4 : 0));
         else loB = Math.min(loB, its[0].step - (g.up ? 0 : 7) - (its.some(i => i.ott < 0) ? 4 : 0));
       }
-      s.above = Math.max(3.6, (hiT - 38) / 2 + 1.6);
+      s.above = Math.max(3.6, (hiT - 38) / 2 + 1.6) + (print && s.bars.some(b => b.bpm) ? 2.6 : 0);
       s.below = Math.max(3.9, (18 - loB) / 2 + 1.6 + (song.pedal && song.pedal.length ? 2.6 : 0));
       const row = i % rows, slot = (h - 8) / rows;
       s.trebleTop = top + 4 + row * slot + (slot - 14 * sp) / 2 + sp * 0.4;
@@ -2148,14 +2223,16 @@
       ctx.quadraticCurveTo(bx - sp * 0.8, (bm + s.bassBottom) / 2, bx, s.bassBottom); ctx.stroke();
       ctx.textAlign = "center"; ctx.textBaseline = "alphabetic"; ctx.fillStyle = INK;
       ctx.font = clefFont(5.6); ctx.fillText("\u{1D11E}", lx + sp * 2.4, s.trebleBottom + sp * 0.9);
-      ctx.font = clefFont(3.9); ctx.fillText("\u{1D122}", lx + sp * 2.4, s.bassBottom - sp * 0.75);
+      const lowTreble = !!s.bars[0].clefB;                 // the left hand starts this line in the treble clef
+      if (lowTreble) ctx.fillText("\u{1D11E}", lx + sp * 2.4, s.bassBottom + sp * 0.9);
+      else { ctx.font = clefFont(3.9); ctx.fillText("\u{1D122}", lx + sp * 2.4, s.bassBottom - sp * 0.75); }
       // key signature on every line, time signature on the first
       const ks = Math.sign(S.key);
       ctx.font = `700 ${Math.round(sp * 2.1)}px system-ui, serif`; ctx.textBaseline = "middle";
       for (let i = 0; i < Math.abs(S.key); i++) {
         const x = lx + sp * (5.0 + i * 0.95), st = KEY_STEPS[ks][i];
         ctx.fillText(ks > 0 ? "♯" : "♭", x, yOf("t", st) + (ks > 0 ? 0 : -sp * 0.3));
-        ctx.fillText(ks > 0 ? "♯" : "♭", x, yOf("b", st - 14) + (ks > 0 ? 0 : -sp * 0.3));
+        ctx.fillText(ks > 0 ? "♯" : "♭", x, yOf("b", st - (lowTreble ? 12 : 14)) + (ks > 0 ? 0 : -sp * 0.3));
       }
       ctx.textBaseline = "alphabetic";
       if (si === 0) {
@@ -2177,6 +2254,21 @@
       const bw = printing ? Math.max(1.4, sp * 0.12) : 1.4;
       for (const b of s.bars) ctx.fillRect(Math.round(b.end) - bw, s.trebleTop, bw, s.bassBottom - s.trebleTop);
       if (si === lastSys) { ctx.fillRect(Math.round(s.end) - 4.5, s.trebleTop, 4.5, s.bassBottom - s.trebleTop); ctx.fillRect(Math.round(s.end) - 8.5, s.trebleTop, 1.4, s.bassBottom - s.trebleTop); }
+      // a new tempo over its bar (on the printed page)
+      if (printing) for (const b of s.bars) if (b.bpm) {
+        const qx = b.x + sp * 0.9, qy = s.trebleTop - (s.above - 1.3) * sp;
+        ctx.fillStyle = INK;
+        ctx.save(); ctx.translate(qx, qy - sp * 0.3); ctx.rotate(-0.33); ctx.beginPath(); ctx.ellipse(0, 0, sp * 0.52, sp * 0.36, 0, 0, Math.PI * 2); ctx.fill(); ctx.restore();
+        ctx.fillRect(qx + sp * 0.36, qy - sp * 2.4, Math.max(1, sp * 0.13), sp * 2.1);
+        ctx.textAlign = "left"; ctx.textBaseline = "alphabetic"; ctx.font = `700 ${Math.round(sp * 1.55)}px Georgia, "Times New Roman", serif`;
+        ctx.fillText("= " + b.bpm, qx + sp * 1.3, qy);
+      }
+      // a change of clef for the left hand: a small clef just before the bar line
+      ctx.fillStyle = INK; ctx.textAlign = "center"; ctx.textBaseline = "alphabetic";
+      for (const b of s.bars) if (b.clefNext) {
+        if (b.clefNext === "t") { ctx.font = clefFont(4.2); ctx.fillText("\u{1D11E}", b.end - sp * 1.5, s.bassBottom + sp * 0.43); }
+        else { ctx.font = clefFont(2.95); ctx.fillText("\u{1D122}", b.end - sp * 1.5, s.bassBottom - sp * 1.3); }
+      }
       // sustain pedal: "Ped." where it goes down, a line while it's held, a tick where it lifts
       if (song.pedal && song.pedal.length) {
         let lowest = 18;                                   // below the lowest note of the line
@@ -2412,7 +2504,7 @@
         layout[page].push(i); y += need;
       });
       printing = { labels };
-      const bpm = Math.round(60 / (song.beat || 0.5));
+      const bpm = song.exact && def.grid.bpm && def.grid.bpm.length ? def.grid.bpm[0][1] : Math.round(60 / (song.beat || 0.5));
       layout.forEach((lines, pi) => {
         const cv = document.createElement("canvas"); cv.width = PAGE_W; cv.height = PAGE_H;
         ctx = cv.getContext("2d");
@@ -2487,7 +2579,9 @@
       printedPdf = null;                                             // made shortly after, ready for Print / Download
       const these = printed;
       setTimeout(() => { if (printed === these && !printedPdf) printedPdf = pdfFromPages(printed); }, 700);
-      $("printInfo").textContent = `${printed.length} page${printed.length > 1 ? "s" : ""} · ${{ easy: "Easy", medium: "Medium", hard: "Hard", extra: "Extra hard", insane: "Extra extra hard" }[ui.level.value]} version (change it on the start card)`;
+      $("printInfo").textContent = `${printed.length} page${printed.length > 1 ? "s" : ""} · ${{ easy: "Easy", medium: "Medium", hard: "Hard", extra: "Extra hard", insane: "Extra extra hard" }[ui.level.value]} version (change it on the start card)` +
+        (staleMidi(def) ? " · ⚠ This MIDI file was added before Keyfall kept a file's bars, key and hands: remove the song (✕) and add the file again to get it exactly as written."
+          : song.exact ? (ui.level.value === "hard" ? ` · Written as the MIDI file says (${def.grid.sig[0]}/${def.grid.sig[1]}).` : " · Pick “Hard: every note” to get it exactly as the MIDI file says.") : "");
     };
     $("printNames").onchange = render;
     $("printClose").onclick = () => { view.hidden = true; box.textContent = ""; printed = printedPdf = null; };
@@ -3524,7 +3618,8 @@
     const title = f.name.replace(/\.[^.]+$/, "").replace(/[_]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 60) || "My song";
     try {
       let got;
-      if (isMidi) got = parseMidi(await f.arrayBuffer());
+      let mid = null;
+      if (isMidi) { const buf = await f.arrayBuffer(); got = parseMidi(buf); if (got.grid && buf.byteLength <= 400000) mid = b64(buf); }
       else {
         $("importBtn").classList.add("busy");
         setFx(false);                                     // (give the graphics memory to the note finder)
@@ -3542,7 +3637,7 @@
       SONGS.push({ title, by: got.beat ? "Piano arrangement" : isMidi ? "Imported" : "From a recording", level: "My songs", notes,
         ...(isMidi ? {} : { model: usedModel }),
         ...(got.pedal && got.pedal.length ? { pedal: got.pedal } : {}), ...(got.beat ? { beat: got.beat, bar0: got.bar0 } : {}),
-        ...(got.grid ? { grid: got.grid, split: got.split } : {}) });
+        ...(got.grid ? { grid: got.grid, split: got.split, pv: MIDI_V } : {}), ...(mid ? { mid } : {}) });
       saveImported(); refreshOptions();
       msg.textContent = `Added “${title}” (${notes.length} notes). Pick Easy, Medium, Hard, Extra hard or Extra extra hard when you open it.` +
         (lastFail ? ` (The chosen note finder failed — “${lastFail.slice(0, 120)}” — so the standard one was used.)` : "");
@@ -3685,6 +3780,10 @@
 
   window.addEventListener("resize", () => { layout(); grad = null; });
   layout(); songChanged(); showHome();
+  {                                                         // MIDI songs from before files were kept can't be read again: say so
+    const old = SONGS.filter(staleMidi);
+    if (old.length) $("importMsg").textContent = `“${old[0].title}”${old.length > 1 ? ` and ${old.length - 1} more MIDI song${old.length > 2 ? "s" : ""}` : ""} was added before Keyfall kept a MIDI file's bars, key and hands. Remove it (✕) and add the file again to get its sheet music exactly as written.`;
+  }
   // Safari keeps the page for a while after an update: if the server has a newer version, offer it
   async function checkForUpdate() {
     try {
